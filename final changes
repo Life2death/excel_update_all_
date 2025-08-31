@@ -1,0 +1,171 @@
+Option Explicit
+
+' Helper Functions
+Private Function SheetExists(wb As Workbook, sheetName As String) As Boolean
+    On Error Resume Next
+    SheetExists = Not wb.Sheets(sheetName) Is Nothing
+    On Error GoTo 0
+End Function
+
+Private Function FileExists(path As String) As Boolean
+    FileExists = Dir(path) <> ""
+End Function
+
+Private Function GetLastRow(ws As Worksheet, col As String) As Long
+    GetLastRow = ws.Cells(ws.Rows.Count, col).End(xlUp).Row
+End Function
+
+Private Function GetLastColumn(ws As Worksheet) As Long
+    GetLastColumn = ws.Cells(1, ws.Columns.Count).End(xlToLeft).Column
+End Function
+
+Private Sub AppendLog(logWS As Worksheet, logDate As String, logTime As String, target As String, oldRec As Long, newRec As Long, status As String)
+    Dim nextRow As Long: nextRow = GetLastRow(logWS, "A") + 1
+    With logWS
+        .Cells(nextRow, 1).Value = logDate
+        .Cells(nextRow, 2).Value = logTime
+        .Cells(nextRow, 3).Value = target
+        .Cells(nextRow, 4).Value = oldRec
+        .Cells(nextRow, 5).Value = newRec
+        .Cells(nextRow, 6).Value = status
+    End With
+End Sub
+
+' Main Subroutines
+Sub AddButton()
+    ' Run this once to create the "logs" sheet (if needed) and add the "update sheet" button to it
+    Dim centralWB As Workbook: Set centralWB = ThisWorkbook
+    Dim logWS As Worksheet
+    If Not SheetExists(centralWB, "logs") Then
+        Set logWS = centralWB.Sheets.Add(After:=centralWB.Sheets(centralWB.Sheets.Count))
+        logWS.Name = "logs"
+        With logWS.Range("A1:E1")
+            .Value = Array("Date", "Time", "Target Sheet", "Old Records", "New Records", "Status")
+            .Font.Bold = True
+        End With
+    Else
+        Set logWS = centralWB.Sheets("logs")
+    End If
+    
+    ' Remove existing button if any (to avoid duplicates)
+    Dim shp As Shape
+    For Each shp In logWS.Shapes
+        If shp.Name = "UpdateButton" Then shp.Delete
+    Next shp
+    
+    ' Add button
+    Dim btn As Shape
+    Set btn = logWS.Shapes.AddFormControl(xlButtonControl, Left:=10, Top:=10, Width:=100, Height:=30)
+    btn.Name = "UpdateButton"
+    btn.TextFrame.Characters.Text = "update sheet"
+    btn.OnAction = "UpdateSheets"
+End Sub
+
+Sub UpdateSheets()
+    Dim centralWB As Workbook: Set centralWB = ThisWorkbook
+    Dim folder As String: folder = "C:\CVM_UPDATE\"
+    Dim backupName As String: backupName = "cvm_sbt_" & Format(Date, "dd-mm-yyyy") & ".xlsx"
+    
+    ' Backup (overwrite if exists)
+    Application.DisplayAlerts = False
+    centralWB.SaveCopyAs folder & backupName
+    Application.DisplayAlerts = True
+    
+    ' Get/create logs sheet
+    Dim logWS As Worksheet
+    If Not SheetExists(centralWB, "logs") Then
+        Set logWS = centralWB.Sheets.Add(After:=centralWB.Sheets(centralWB.Sheets.Count))
+        logWS.Name = "logs"
+        With logWS.Range("A1:E1")
+            .Value = Array("Date", "Time", "Target Sheet", "Old Records", "New Records", "Status")
+            .Font.Bold = True
+        End With
+    Else
+        Set logWS = centralWB.Sheets("logs")
+    End If
+    
+    ' Hardcoded all 8 source files
+    Dim allSources() As Variant
+    allSources = Array("CAMP_CVM.xlsx", "CAMP_SBT.xlsx", "ARCHER.xlsx", _
+                       "16944_APPSEC_CVM.xlsx", "162000_APPSEC_CVM.xlsx", "163431_APPSEC_CVM.xlsx", _
+                       "16944_APPSEC_SBT.xlsx", "162000_APPSEC_SBT.xlsx")
+    
+    ' Check if all files exist
+    Dim missing As String, src As Variant
+    For Each src In allSources
+        If Not FileExists(folder & src) Then
+            If missing <> "" Then missing = missing & ", "
+            missing = missing & src
+        End If
+    Next src
+    
+    If missing <> "" Then
+        ' Log failure and exit
+        AppendLog logWS, Format(Date, "dd-mm-yyyy"), Format(Time, "hh:mm:ss"), "All Targets", 0, 0, "Fail - Missing files: " & missing
+        MsgBox "Update failed—check logs for details"
+        Exit Sub
+    End If
+    
+    ' Proceed with updates
+    Application.ScreenUpdating = False
+    Application.Calculation = xlCalculationManual  ' Speed up
+    
+    ' Single mappings
+    Dim sourceArray() As Variant
+    sourceArray = Array("CAMP_CVM.xlsx")
+    UpdateTarget sourceArray, centralWB.Sheets("cvm_camp_rpt"), folder, logWS
+    sourceArray = Array("CAMP_SBT.xlsx")
+    UpdateTarget sourceArray, centralWB.Sheets("sbt_camp_rpt"), folder, logWS
+    sourceArray = Array("ARCHER.xlsx")
+    UpdateTarget sourceArray, centralWB.Sheets("archer_status_rpt"), folder, logWS
+    
+    ' Multi CVM
+    sourceArray = Array("16944_APPSEC_CVM.xlsx", "162000_APPSEC_CVM.xlsx", "163431_APPSEC_CVM.xlsx")
+    UpdateTarget sourceArray, centralWB.Sheets("cvm_appsec_rpt"), folder, logWS
+    
+    ' Multi SBT
+    sourceArray = Array("16944_APPSEC_SBT.xlsx", "162000_APPSEC_SBT.xlsx")
+    UpdateTarget sourceArray, centralWB.Sheets("sbt_appsec_rpt"), folder, logWS
+    
+    Application.ScreenUpdating = True
+    Application.Calculation = xlCalculationAutomatic
+    MsgBox "all sheets have been updated successfully"
+End Sub
+
+Private Sub UpdateTarget(sourceFiles() As Variant, targetWS As Worksheet, folder As String, logWS As Worksheet)
+    ' Uniform logic: Clear data rows 2+ (preserve header), paste data from each source A2+ vertically starting at A2, no blanks
+    Dim oldRows As Long
+    oldRows = GetLastRow(targetWS, "A") - 1  ' Exclude header
+    
+    ' Clear data rows (use ClearContents to avoid #REF)
+    If oldRows > 0 Then
+        Dim dataRange As Range
+        Set dataRange = targetWS.Range(targetWS.Cells(2, 1), targetWS.Cells(targetWS.Rows.Count, targetWS.Columns.Count))
+        dataRange.ClearContents
+    End If
+    
+    Dim pasteRow As Long: pasteRow = 2
+    Dim totalNewRows As Long
+    Dim i As Integer
+    For i = LBound(sourceFiles) To UBound(sourceFiles)
+        Dim srcPath As String: srcPath = folder & sourceFiles(i)
+        Dim srcWB As Workbook: Set srcWB = Workbooks.Open(srcPath, ReadOnly:=True)
+        Dim srcWS As Worksheet: Set srcWS = srcWB.Sheets(1)
+        
+        Dim srcLastRow As Long: srcLastRow = GetLastRow(srcWS, "A")
+        If srcLastRow > 1 Then  ' Has data
+            Dim srcLastCol As Long: srcLastCol = GetLastColumn(srcWS)
+            Dim srcDataRng As Range
+            Set srcDataRng = srcWS.Range(srcWS.Cells(2, 1), srcWS.Cells(srcLastRow, srcLastCol))
+            ' Copy values directly without using clipboard
+            targetWS.Cells(pasteRow, 1).Resize(srcDataRng.Rows.Count, srcDataRng.Columns.Count).Value = srcDataRng.Value
+            totalNewRows = totalNewRows + srcDataRng.Rows.Count
+            pasteRow = pasteRow + srcDataRng.Rows.Count
+        End If
+        
+        srcWB.Close SaveChanges:=False
+    Next i
+    
+    Application.CutCopyMode = False  ' Clear clipboard
+    AppendLog logWS, Format(Date, "dd-mm-yyyy"), Format(Time, "hh:mm:ss"), targetWS.Name, oldRows, totalNewRows, "Success"
+End Sub
